@@ -1,5 +1,5 @@
 use arrow_array::Float64Array;
-use geo::{Euclidean, Length};
+use geo::{Euclidean, Geodesic, Haversine, Length, Rhumb};
 use geo_traits::GeometryTrait;
 use geo_traits::to_geo::{ToGeoLine, ToGeoLineString, ToGeoMultiLineString};
 use geoarrow_array::{GeoArrowArray, GeoArrowArrayAccessor, downcast_geoarrow_array};
@@ -10,22 +10,43 @@ use geoarrow_schema::error::GeoArrowResult;
 /// Only LineString and MultiLineString geometries will have non-zero lengths.
 /// Other geometry types (including polygons) will return a length of 0.0.
 pub fn euclidean_length(array: &dyn GeoArrowArray) -> GeoArrowResult<Float64Array> {
-    downcast_geoarrow_array!(array, _length_impl)
+    downcast_geoarrow_array!(array, _length_impl, &Euclidean)
 }
 
-pub fn _length_impl<'a>(array: &'a impl GeoArrowArrayAccessor<'a>) -> GeoArrowResult<Float64Array> {
+/// Compute the geodesic length, in meters, of linear geometries. Coordinates are
+/// lon/lat degrees.
+pub fn geodesic_length(array: &dyn GeoArrowArray) -> GeoArrowResult<Float64Array> {
+    downcast_geoarrow_array!(array, _length_impl, &Geodesic)
+}
+
+/// Compute the great-circle length, in meters, of linear geometries. Coordinates
+/// are lon/lat degrees.
+pub fn haversine_length(array: &dyn GeoArrowArray) -> GeoArrowResult<Float64Array> {
+    downcast_geoarrow_array!(array, _length_impl, &Haversine)
+}
+
+/// Compute the rhumb-line length, in meters, of linear geometries. Coordinates
+/// are lon/lat degrees.
+pub fn rhumb_length(array: &dyn GeoArrowArray) -> GeoArrowResult<Float64Array> {
+    downcast_geoarrow_array!(array, _length_impl, &Rhumb)
+}
+
+pub fn _length_impl<'a, M: Length<f64>>(
+    array: &'a impl GeoArrowArrayAccessor<'a>,
+    metric: &M,
+) -> GeoArrowResult<Float64Array> {
     let mut result = Float64Array::builder(array.len());
     for geom in array.iter() {
         if let Some(geom) = geom {
             match geom?.as_type() {
                 geo_traits::GeometryType::Line(l) => {
-                    result.append_value(Euclidean.length(&l.to_line()))
+                    result.append_value(metric.length(&l.to_line()))
                 }
                 geo_traits::GeometryType::LineString(ls) => {
-                    result.append_value(Euclidean.length(&ls.to_line_string()))
+                    result.append_value(metric.length(&ls.to_line_string()))
                 }
                 geo_traits::GeometryType::MultiLineString(mls) => {
-                    result.append_value(Euclidean.length(&mls.to_multi_line_string()))
+                    result.append_value(metric.length(&mls.to_multi_line_string()))
                 }
                 _ => result.append_value(0.0),
             }
@@ -39,7 +60,7 @@ pub fn _length_impl<'a>(array: &'a impl GeoArrowArrayAccessor<'a>) -> GeoArrowRe
 #[cfg(test)]
 mod test {
 
-    use geo::{Euclidean, Length, LineString, MultiLineString, Point};
+    use geo::{Euclidean, Geodesic, Haversine, Length, LineString, MultiLineString, Point, Rhumb};
     use geoarrow_array::array::PointArray;
     use geoarrow_array::builder::{
         LineStringBuilder, MultiLineStringBuilder, PointBuilder, WkbBuilder,
@@ -143,5 +164,26 @@ mod test {
         assert_eq!(2, result.len());
         assert_eq!(result.value(0), 0.0);
         assert_eq!(result.value(1), 0.0);
+    }
+
+    #[test]
+    fn metric_variants_linestring() {
+        let mut builder = LineStringBuilder::new(
+            geoarrow_schema::LineStringType::new(Dimension::XY, Default::default())
+                .with_coord_type(CoordType::Separated),
+        );
+        let ls = LineString::from(vec![(0.0, 0.0), (0.0, 1.0), (1.0, 1.0)]);
+        builder.push_geometry(Some(&ls)).unwrap();
+        let array = builder.finish();
+
+        assert_eq!(
+            geodesic_length(&array).unwrap().value(0),
+            Geodesic.length(&ls)
+        );
+        assert_eq!(
+            haversine_length(&array).unwrap().value(0),
+            Haversine.length(&ls)
+        );
+        assert_eq!(rhumb_length(&array).unwrap().value(0), Rhumb.length(&ls));
     }
 }
